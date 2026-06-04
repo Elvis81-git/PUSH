@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>Render 房主開局版本</title>
+    <style>
+        * { box-sizing: border-box; -webkit-touch-callout: none; -webkit-user-select: none; }
+        body { 
+            margin: 0; padding: 0; background: #222; overflow: hidden; font-family: sans-serif;
+            position: fixed; width: 100%; height: 100%;
+        }
+        #skillSelector { display: flex; justify-content: center; background: #333; padding: 10px; gap: 10px; }
+        #skillSelector select { padding: 8px; font-size: 14px; border-radius: 50px; border: none; font-weight: bold; background: #fff; outline: none; }
+        
+        #lobbyOverlay {
+            position: absolute; top: 50px; left: 50%; transform: translateX(-50%);
+            width: 90vw; max-width: 450px; background: rgba(0,0,0,0.85);
+            border-radius: 12px; padding: 15px; color: white; text-align: center;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.6); z-index: 10;
+        }
+        #playerList { text-align: left; background: #444; padding: 8px; border-radius: 6px; margin: 10px 0; max-height: 120px; overflow-y: auto; font-size: 13px; }
+        
+        .ready-btn { 
+            width: 100%; padding: 12px; font-size: 16px; border-radius: 25px; border: none; 
+            color: white; font-weight: bold; cursor: pointer; transition: 0.2s;
+        }
+        /* 房主專用按鈕樣式 */
+        .ready-btn.master { background: #3498db; }
+        .ready-btn.master:disabled { background: #7f8c8d; cursor: not-allowed; opacity: 0.6; }
+
+        #gameCanvas { 
+            display: block; margin: 5px auto; background: #fff; box-shadow: 0 0 10px rgba(0,0,0,0.5); 
+            max-width: 95vw; max-height: 52vh;
+        }
+        
+        #announcement {
+            width: 95vw; margin: 0 auto; background: rgba(0,0,0,0.6); color: #f1c40f; 
+            text-align: center; font-size: 12px; font-weight: bold; padding: 4px; border-radius: 4px; height: 22px; overflow: hidden;
+        }
+
+        #joystickContainer { position: absolute; bottom: 25px; left: 25px; width: 130px; height: 130px; background: rgba(255,255,255,0.15); border-radius: 50%; touch-action: none; }
+        .btn-container { position: absolute; bottom: 25px; right: 25px; display: flex; flex-direction: column; gap: 12px; touch-action: none; }
+        .game-btn { width: 70px; height: 70px; border-radius: 50%; border: none; color: white; font-weight: bold; font-size: 15px; box-shadow: 0 4px 6px rgba(0,0,0,0.4); cursor: pointer; }
+        #pushBtn { background: #e67e22; }
+        #skillBtn { background: #3498db; }
+        .game-btn:active { transform: scale(0.9); filter: brightness(0.8); }
+    </style>
+    <script src="/socket.io/socket.io.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/nipplejs/0.10.1/nipplejs.min.js"></script>
+</head>
+<body>
+
+    <div id="skillSelector">
+        <select id="skillDropdown">
+            <option value="1">1. 🚀 衝刺技能</option>
+            <option value="2">2. ❄️ 橫向滑行冰牆</option>
+            <option value="3">3. ⚡ 電磁雷射砲</option>
+            <option value="4">4. 🌊 全方位衝擊波</option>
+        </select>
+    </div>
+
+    <div id="lobbyOverlay">
+        <h3 id="lobbyTitle">🎮 遊戲大廳準備室</h3>
+        <div id="playerList">等待玩家加入中...</div>
+        <button id="readyButton" class="ready-btn">點擊準備 (Ready)</button>
+    </div>
+
+    <div id="announcement">系統提示：歡迎來到準備大廳！</div>
+
+    <canvas id="gameCanvas" width="600" height="600"></canvas>
+    <div id="joystickContainer"></div>
+
+    <div class="btn-container">
+        <button id="skillBtn" class="game-btn">技能</button>
+        <button id="pushBtn" class="game-btn">推人</button>
+    </div>
+
+    <script>
+        const socket = io(); 
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        
+        let currentStatus = "LOBBY";
+        let currentMasterId = null;
+        let gameState = { players: {}, poisonCircle: { x: 300, y: 300, r: 280 }, iceWalls: [], laserBeams: [] };
+        let moveVector = { vx: 0, vy: 0 };
+        let pushFXs = [];
+
+        socket.on('gameStateChange', (data) => {
+            currentStatus = data.status;
+            if (data.masterId) currentMasterId = data.masterId;
+
+            const lobbyOverlay = document.getElementById('lobbyOverlay');
+            const readyBtn = document.getElementById('readyButton');
+            
+            if (currentStatus === "LOBBY") {
+                lobbyOverlay.style.display = "block";
+                document.getElementById('lobbyTitle').innerText = "🎮 遊戲大廳準備室";
+                updateButtonUI();
+            } 
+            else if (currentStatus === "INGAME") {
+                lobbyOverlay.style.display = "none"; 
+            } 
+            else if (currentStatus === "GAMEOVER") {
+                lobbyOverlay.style.display = "block"; 
+                document.getElementById('lobbyTitle').innerText = "🏆 戰局結束！";
+                document.getElementById('playerList').innerHTML = `<b style='color:#f1c40f;font-size:15px;'>${data.winner}</b><br><br><span style='color:#bbb'>5 秒後自動回到準備大廳...</span>`;
+                readyBtn.style.display = "none";
+            }
+        });
+
+        socket.on('gameUpdate', (data) => { 
+            gameState = data; 
+            if (data.masterId) currentMasterId = data.masterId;
+            
+            if (currentStatus === "LOBBY") {
+                let listHtml = "";
+                Object.values(gameState.players).forEach(p => {
+                    let isMe = p.id === socket.id ? " (我)" : "";
+                    let identity = p.id === currentMasterId ? " <b style='color:#f1c40f'>[👑房主]</b>" : "";
+                    
+                    let readyStatus = "";
+                    if (p.id === currentMasterId) {
+                        readyStatus = "<span style='color:#3498db'>● 管理中</span>";
+                    } else {
+                        readyStatus = p.isReady ? "<span style='color:#2ecc71'>● 已準備</span>" : "<span style='color:#e74c3c'>○ 未準備</span>";
+                    }
+                    
+                    listHtml += `<div style='display:flex; justify-content:space-between; margin-bottom:4px;'><span>${p.name}${isMe}${identity}</span>${readyStatus}</div>`;
+                });
+                document.getElementById('playerList').innerHTML = listHtml;
+                updateButtonUI();
+            }
+        });
+
+        // 🧠 前端動態更新按鈕文字與鎖定邏輯
+        function updateButtonUI() {
+            const readyBtn = document.getElementById('readyButton');
+            if (currentStatus !== "LOBBY") return;
+
+            readyBtn.style.display = "block";
+
+            if (socket.id === currentMasterId) {
+                // 如果我是房主
+                readyBtn.classList.add('master');
+                
+                // 檢查除了房主之外，其他玩家是不是都準備好了
+                let playersArr = Object.values(gameState.players);
+                let otherPlayers = playersArr.filter(p => p.id !== currentMasterId);
+                let allOthersReady = otherPlayers.length > 0 && otherPlayers.every(p => p.isReady);
+
+                // 只有其他人都準備好了，按鈕才可以按
+                if (allOthersReady) {
+                    readyBtn.innerText = "🚀 開始遊戲 (Start Game)";
+                    readyBtn.style.background = "#3498db";
+                    readyBtn.disabled = false;
+                } else {
+                    readyBtn.innerText = "⏳ 等待其他人準備...";
+                    readyBtn.style.background = "#7f8c8d";
+                    readyBtn.disabled = true; // 鎖定按鈕！
+                }
+            } else {
+                // 如果我是一般玩家
+                readyBtn.classList.remove('master');
+                readyBtn.disabled = false;
+                
+                let myData = gameState.players[socket.id];
+                if (myData && myData.isReady) {
+                    readyBtn.innerText = "取消準備 (Cancel)";
+                    readyBtn.style.background = "#e74c3c";
+                } else {
+                    readyBtn.innerText = "點擊準備 (Ready)";
+                    readyBtn.style.background = "#2ecc71";
+                }
+            }
+        }
+
+        document.getElementById('readyButton').addEventListener('click', () => {
+            socket.emit('playerToggleReady');
+        });
+
+        socket.on('chatMessage', (msg) => { document.getElementById('announcement').innerText = msg; });
+        socket.on('visualPush', (fxData) => { pushFXs.push({ x: fxData.x, y: fxData.y, angle: fxData.angle, timer: 3 }); });
+
+        document.getElementById('skillDropdown').addEventListener('change', (e) => {
+            socket.emit('chooseSkill', e.target.value);
+            document.getElementById('skillBtn').focus();
+        });
+
+        function drawGame() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.strokeStyle = '#000'; ctx.lineWidth = 5; ctx.strokeRect(0, 0, canvas.width, canvas.height);
+
+            if (currentStatus === "INGAME" || currentStatus === "GAMEOVER") {
+                ctx.beginPath(); ctx.arc(gameState.poisonCircle.x, gameState.poisonCircle.y, gameState.poisonCircle.r, 0, Math.PI * 2);
+                ctx.strokeStyle = '#ff0000'; ctx.lineWidth = 4; ctx.stroke();
+
+                if (gameState.iceWalls) {
+                    gameState.iceWalls.forEach(wall => {
+                        ctx.beginPath(); ctx.arc(wall.x, wall.y, wall.r, 0, Math.PI * 2);
+                        ctx.fillStyle = '#a5dff9'; ctx.fill(); ctx.strokeStyle = '#4ba3e3'; ctx.lineWidth = 2; ctx.stroke();
+                    });
+                }
+
+                if (gameState.laserBeams) {
+                    gameState.laserBeams.forEach(laser => {
+                        ctx.save(); ctx.translate(laser.x, laser.y); ctx.rotate(laser.angle);
+                        ctx.fillStyle = 'rgba(255, 255, 255, 0.95)'; ctx.fillRect(0, -12, 500, 24);
+                        ctx.strokeStyle = '#f1c40f'; ctx.lineWidth = 4; ctx.strokeRect(0, -12, 500, 24);
+                        ctx.restore();
+                    });
+                }
+
+                if (gameState.items) {
+                    gameState.items.forEach(it => {
+                        ctx.save(); ctx.globalAlpha = it.active ? 1.0 : 0.3 + Math.abs(Math.sin(Date.now() / 100)) * 0.4;
+                        ctx.beginPath(); ctx.rect(it.x - 9, it.y - 9, 18, 18);
+                        if (it.type === 'trap') {
+                            if (it.subType === 1) ctx.fillStyle = '#1e3799';
+                            else if (it.subType === 2) ctx.fillStyle = '#78e08f';
+                            else if (it.subType === 3) ctx.fillStyle = '#8c7ae6';
+                        } else {
+                            if (it.subType === 1) ctx.fillStyle = '#eb4d4b';
+                            else if (it.subType === 2) ctx.fillStyle = '#f9ca24';
+                            else if (it.subType === 3) ctx.fillStyle = '#badc58'; 
+                        }
+                        ctx.fill(); ctx.strokeStyle = '#222'; ctx.lineWidth = 2; ctx.stroke();
+                        ctx.fillStyle = '#fff'; ctx.font = 'bold 10px sans-serif';
+                        let icon = it.type === 'trap' ? '💀' : '⭐';
+                        if(it.subType === 3 && it.type === 'buff') icon = '⚡';
+                        ctx.fillText(icon, it.x - 5, it.y + 4); ctx.restore();
+                    });
+                }
+            }
+
+            for (let i = pushFXs.length - 1; i >= 0; i--) {
+                let fx = pushFXs[i]; fx.timer--;
+                ctx.save(); ctx.translate(fx.x, fx.y); ctx.rotate(fx.angle);
+                ctx.fillStyle = 'rgba(243, 156, 18, 0.6)'; ctx.strokeStyle = 'rgba(211, 84, 0, 0.8)'; ctx.lineWidth = 2;
+                ctx.beginPath(); ctx.arc(30, -12, 6, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+                ctx.beginPath(); ctx.arc(30, 12, 6, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+                ctx.restore();
+                if (fx.timer <= 0) pushFXs.splice(i, 1);
+            }
+
+            Object.keys(gameState.players).forEach(id => {
+                let p = gameState.players[id];
+                if (!p.isAlive) return; 
+
+                let visualRadius = 15;
+                if (p.giantTicks > 0) visualRadius = 23;
+                if (p.tinyTicks > 0) visualRadius = 9;
+
+                if (p.isCharging) {
+                    ctx.save(); ctx.beginPath(); ctx.setLineDash([8, 6]); ctx.moveTo(p.x, p.y);
+                    ctx.lineTo(p.x + Math.cos(p.angle) * 500, p.y + Math.sin(p.angle) * 500);
+                    ctx.strokeStyle = 'rgba(230, 126, 34, 0.85)'; ctx.lineWidth = 3; ctx.stroke(); ctx.restore();
+                    ctx.beginPath(); ctx.arc(p.x, p.y, visualRadius + 7, 0, Math.PI * 2); ctx.strokeStyle = '#e67e22'; ctx.lineWidth = 2; ctx.stroke();
+                }
+
+                ctx.beginPath(); ctx.arc(p.x, p.y, visualRadius, 0, Math.PI * 2);
+                ctx.fillStyle = p.color; ctx.fill();
+                if (p.freezeTicks > 0) { ctx.fillStyle = 'rgba(52, 152, 219, 0.5)'; ctx.fill(); }
+                ctx.strokeStyle = '#333'; ctx.stroke();
+
+                ctx.beginPath(); ctx.moveTo(p.x, p.y);
+                ctx.lineTo(p.x + Math.cos(p.angle) * (visualRadius + 5), p.y + Math.sin(p.angle) * (visualRadius + 5));
+                ctx.strokeStyle = '#000'; ctx.lineWidth = 3; ctx.stroke();
+
+                let barY = p.y - visualRadius - 10;
+                ctx.fillStyle = '#ff0000'; ctx.fillRect(p.x - 20, barY, 40, 5);
+                ctx.fillStyle = '#00ff00'; ctx.fillRect(p.x - 20, barY, 40 * (p.hp / 100), 5);
+                
+                if (p.skillCD > 0) {
+                    ctx.fillStyle = '#444'; ctx.fillRect(p.x - 20, barY - 6, 40, 4);
+                    ctx.fillStyle = '#3498db'; 
+                    let cdRatio = p.skillCD / p.skillMaxCD;
+                    ctx.fillRect(p.x - 20, barY - 6, 40 * cdRatio, 4);
+                }
+
+                let labelText = "";
+                if (p.reverseTicks > 0) labelText += "🌀反 ";
+                if (p.webTicks > 0) labelText += "🕸️慢 ";
+                if (p.hasFastCD) labelText += "⚡神 ";
+                if (labelText.length > 0) { ctx.fillStyle = '#e74c3c'; ctx.font = 'bold 9px Arial'; ctx.fillText(labelText, p.x - 18, barY - 12); }
+
+                if (id === socket.id) {
+                    ctx.fillStyle = '#000'; ctx.font = 'bold 11px Arial';
+                    ctx.fillText("我", p.x - 6, barY - (labelText.length > 0 ? 22 : 12));
+                }
+            });
+
+            requestAnimationFrame(drawGame);
+        }
+        requestAnimationFrame(drawGame);
+
+        const manager = nipplejs.create({ zone: document.getElementById('joystickContainer'), mode: 'static', position: { left: '65px', top: '65px' }, color: 'white' });
+        manager.on('move', (evt, data) => { if (data.vector) { moveVector.vx = data.vector.x; moveVector.vy = -data.vector.y; socket.emit('playerMove', moveVector); } });
+        manager.on('end', () => { moveVector = { vx: 0, vy: 0 }; socket.emit('playerMoveEnd'); });
+
+        document.getElementById('pushBtn').addEventListener('pointerdown', (e) => { e.preventDefault(); socket.emit('pointerdown', { type: 'push' }); socket.emit('playerAction', { type: 'push' }); });
+        document.getElementById('skillBtn').addEventListener('pointerdown', (e) => { e.preventDefault(); socket.emit('playerAction', { type: 'useSkill' }); });
+    </script>
+</body>
+</html>
