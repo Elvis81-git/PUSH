@@ -40,6 +40,7 @@
         }
 
         #joystickContainer { position: absolute; bottom: 25px; left: 25px; width: 130px; height: 130px; background: rgba(255,255,255,0.15); border-radius: 50%; touch-action: none; }
+        #joystickKnob { position: absolute; left: 50%; top: 50%; width: 54px; height: 54px; margin: -27px 0 0 -27px; background: rgba(255,255,255,0.55); border-radius: 50%; pointer-events: none; }
         .btn-container { position: absolute; bottom: 25px; right: 25px; display: flex; flex-direction: column; gap: 12px; touch-action: none; }
         .game-btn { width: 70px; height: 70px; border-radius: 50%; border: none; color: white; font-weight: bold; font-size: 15px; box-shadow: 0 4px 6px rgba(0,0,0,0.4); cursor: pointer; }
         #pushBtn { background: #e67e22; }
@@ -47,7 +48,6 @@
         .game-btn:active { transform: scale(0.9); filter: brightness(0.8); }
     </style>
     <script src="/socket.io/socket.io.js"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/nipplejs/0.10.1/nipplejs.min.js"></script>
 </head>
 <body>
 
@@ -69,7 +69,7 @@
     <div id="announcement">系統提示：歡迎來到準備大廳！</div>
 
     <canvas id="gameCanvas" width="600" height="600"></canvas>
-    <div id="joystickContainer"></div>
+    <div id="joystickContainer"><div id="joystickKnob"></div></div>
 
     <div class="btn-container">
         <button id="skillBtn" class="game-btn">技能</button>
@@ -86,6 +86,8 @@
         let gameState = { players: {}, poisonCircle: { x: 300, y: 300, r: 280 }, iceWalls: [], laserBeams: [] };
         let moveVector = { vx: 0, vy: 0 };
         let pushFXs = [];
+        let lastLobbySig = '';
+        let skillFXs = [];
 
         socket.on('gameStateChange', (data) => {
             currentStatus = data.status;
@@ -105,7 +107,15 @@
             else if (currentStatus === "GAMEOVER") {
                 lobbyOverlay.style.display = "block"; 
                 document.getElementById('lobbyTitle').innerText = "🏆 戰局結束！";
-                document.getElementById('playerList').innerHTML = `<b style='color:#f1c40f;font-size:15px;'>${data.winner}</b><br><br><span style='color:#bbb'>5 秒後自動回到準備大廳...</span>`;
+                const pl = document.getElementById('playerList');
+                pl.textContent = '';
+                const wb = document.createElement('b');
+                wb.style.cssText = 'color:#f1c40f;font-size:15px;';
+                wb.textContent = data.winner || '';
+                const hint = document.createElement('span');
+                hint.style.color = '#bbb';
+                hint.textContent = '5 秒後自動回到準備大廳...';
+                pl.append(wb, document.createElement('br'), document.createElement('br'), hint);
                 readyBtn.style.display = "none";
             }
         });
@@ -115,21 +125,30 @@
             if (data.masterId) currentMasterId = data.masterId;
             
             if (currentStatus === "LOBBY") {
-                let listHtml = "";
-                Object.values(gameState.players).forEach(p => {
-                    let isMe = p.id === socket.id ? " (我)" : "";
-                    let identity = p.id === currentMasterId ? " <b style='color:#f1c40f'>[👑房主]</b>" : "";
-                    
-                    let readyStatus = "";
-                    if (p.id === currentMasterId) {
-                        readyStatus = "<span style='color:#3498db'>● 管理中</span>";
-                    } else {
-                        readyStatus = p.isReady ? "<span style='color:#2ecc71'>● 已準備</span>" : "<span style='color:#e74c3c'>○ 未準備</span>";
-                    }
-                    
-                    listHtml += `<div style='display:flex; justify-content:space-between; margin-bottom:4px;'><span>${p.name}${isMe}${identity}</span>${readyStatus}</div>`;
-                });
-                document.getElementById('playerList').innerHTML = listHtml;
+                const sig = Object.values(gameState.players).map(p => p.id + ':' + p.name + ':' + (p.isReady?1:0) + ':' + (p.id===currentMasterId?1:0)).join('|');
+                if (sig !== lastLobbySig) {
+                    lastLobbySig = sig;
+                    const pl = document.getElementById('playerList');
+                    pl.textContent = '';
+                    Object.values(gameState.players).forEach(p => {
+                        const row = document.createElement('div');
+                        row.style.cssText = 'display:flex; justify-content:space-between; margin-bottom:4px;';
+                        const left = document.createElement('span');
+                        left.textContent = p.name + (p.id === socket.id ? ' (我)' : '');
+                        if (p.id === currentMasterId) {
+                            const crown = document.createElement('b');
+                            crown.style.color = '#f1c40f';
+                            crown.textContent = ' [👑房主]';
+                            left.appendChild(crown);
+                        }
+                        const right = document.createElement('span');
+                        if (p.id === currentMasterId) { right.style.color = '#3498db'; right.textContent = '● 管理中'; }
+                        else if (p.isReady) { right.style.color = '#2ecc71'; right.textContent = '● 已準備'; }
+                        else { right.style.color = '#e74c3c'; right.textContent = '○ 未準備'; }
+                        row.append(left, right);
+                        pl.appendChild(row);
+                    });
+                }
                 updateButtonUI();
             }
         });
@@ -183,6 +202,54 @@
         socket.on('chatMessage', (msg) => { document.getElementById('announcement').innerText = msg; });
         socket.on('visualPush', (fxData) => { pushFXs.push({ x: fxData.x, y: fxData.y, angle: fxData.angle, timer: 3 }); });
 
+        // 像素技能特效（8way-pixel-effects, CC0/MIT, 本地素材不靠 CDN）
+        const FX_DEFS = {
+            dash:  { file: 'dash_trail', scale: 1.1 },
+            ice:   { file: 'ice_wall',   scale: 1.6 },
+            laser: { file: 'railgun',    scale: 2.6 },
+            wave:  { file: 'emp_wave',   scale: 1.5 }
+        };
+        const fxAssets = {};
+        Object.entries(FX_DEFS).forEach(([key, def]) => {
+            const img = new Image();
+            img.src = 'assets/fx/' + def.file + '.png';
+            const asset = { img, meta: null, scale: def.scale };
+            fxAssets[key] = asset;
+            fetch('assets/fx/' + def.file + '.json').then(r => r.json()).then(m => { asset.meta = m; }).catch(() => {});
+        });
+        // 方向列順序 S,SE,E,NE,N,NW,W,SW；angle 0=E, 逆時針為負（canvas y 向下）
+        function angleToDirRow(angle) {
+            const dirs = [2, 1, 0, 7, 6, 5, 4, 3]; // 以 E 為 0、每 45° 一格（y 向下順時針）
+            let idx = Math.round(angle / (Math.PI / 4)) % 8;
+            if (idx < 0) idx += 8;
+            return dirs[idx];
+        }
+        socket.on('skillFX', (d) => {
+            if (fxAssets[d.fx]) skillFXs.push({ fx: d.fx, x: d.x, y: d.y, angle: d.angle, start: performance.now() });
+        });
+        function drawSkillFXs() {
+            const now = performance.now();
+            for (let i = skillFXs.length - 1; i >= 0; i--) {
+                const f = skillFXs[i];
+                const a = fxAssets[f.fx];
+                if (!a || !a.meta || !a.img.complete || a.img.naturalWidth === 0) {
+                    if (now - f.start > 2000) skillFXs.splice(i, 1);
+                    continue;
+                }
+                const m = a.meta;
+                const frame = Math.floor((now - f.start) / 1000 * m.fps);
+                if (frame >= m.frames) { skillFXs.splice(i, 1); continue; }
+                const row = angleToDirRow(f.angle);
+                const pivot = m.pivot[row] || [m.cell / 2, m.cell / 2];
+                const size = m.cell * a.scale;
+                ctx.save();
+                ctx.imageSmoothingEnabled = false;
+                ctx.drawImage(a.img, frame * m.cell, row * m.cell, m.cell, m.cell,
+                    f.x - pivot[0] * a.scale, f.y - pivot[1] * a.scale, size, size);
+                ctx.restore();
+            }
+        }
+
         document.getElementById('skillDropdown').addEventListener('change', (e) => {
             socket.emit('chooseSkill', e.target.value);
             document.getElementById('skillBtn').focus();
@@ -233,6 +300,8 @@
                     });
                 }
             }
+
+            drawSkillFXs();
 
             for (let i = pushFXs.length - 1; i >= 0; i--) {
                 let fx = pushFXs[i]; fx.timer--;
@@ -295,9 +364,49 @@
         }
         requestAnimationFrame(drawGame);
 
-        const manager = nipplejs.create({ zone: document.getElementById('joystickContainer'), mode: 'static', position: { left: '65px', top: '65px' }, color: 'white' });
-        manager.on('move', (evt, data) => { if (data.vector) { moveVector.vx = data.vector.x; moveVector.vy = -data.vector.y; socket.emit('playerMove', moveVector); } });
-        manager.on('end', () => { moveVector = { vx: 0, vy: 0 }; socket.emit('playerMoveEnd'); });
+        // 原生 Pointer Events 搖桿（不靠 CDN，學校網路擋外部服務也能玩）
+        const joyZone = document.getElementById('joystickContainer');
+        const joyKnob = document.getElementById('joystickKnob');
+        let joyPointerId = null;
+        function joyUpdate(e) {
+            const r = joyZone.getBoundingClientRect();
+            let dx = e.clientX - (r.left + r.width / 2);
+            let dy = e.clientY - (r.top + r.height / 2);
+            const max = r.width / 2 - 10;
+            const len = Math.hypot(dx, dy);
+            if (len > max) { dx = dx / len * max; dy = dy / len * max; }
+            joyKnob.style.transform = `translate(${dx}px, ${dy}px)`;
+            moveVector = { vx: dx / max, vy: dy / max };
+            socket.emit('playerMove', moveVector);
+        }
+        function joyEnd() {
+            joyPointerId = null;
+            joyKnob.style.transform = '';
+            moveVector = { vx: 0, vy: 0 };
+            socket.emit('playerMoveEnd');
+        }
+        joyZone.addEventListener('pointerdown', (e) => { e.preventDefault(); joyPointerId = e.pointerId; joyZone.setPointerCapture(e.pointerId); joyUpdate(e); });
+        joyZone.addEventListener('pointermove', (e) => { if (e.pointerId === joyPointerId) joyUpdate(e); });
+        joyZone.addEventListener('pointerup', (e) => { if (e.pointerId === joyPointerId) joyEnd(); });
+        joyZone.addEventListener('pointercancel', (e) => { if (e.pointerId === joyPointerId) joyEnd(); });
+
+        // 鍵盤 WASD / 方向鍵（老師電腦試玩用），空白鍵推人、Shift/J 放技能
+        const keysDown = new Set();
+        function keyboardMove() {
+            let vx = (keysDown.has('d') || keysDown.has('arrowright') ? 1 : 0) - (keysDown.has('a') || keysDown.has('arrowleft') ? 1 : 0);
+            let vy = (keysDown.has('s') || keysDown.has('arrowdown') ? 1 : 0) - (keysDown.has('w') || keysDown.has('arrowup') ? 1 : 0);
+            if (vx === 0 && vy === 0) { socket.emit('playerMoveEnd'); return; }
+            const len = Math.hypot(vx, vy);
+            socket.emit('playerMove', { vx: vx / len, vy: vy / len });
+        }
+        window.addEventListener('keydown', (e) => {
+            const k = e.key.toLowerCase();
+            if (['arrowup','arrowdown','arrowleft','arrowright',' '].includes(k)) e.preventDefault();
+            if (k === ' ' && !e.repeat) { socket.emit('playerAction', { type: 'push' }); return; }
+            if ((k === 'shift' || k === 'j') && !e.repeat) { socket.emit('playerAction', { type: 'useSkill' }); return; }
+            if (!keysDown.has(k)) { keysDown.add(k); keyboardMove(); }
+        });
+        window.addEventListener('keyup', (e) => { keysDown.delete(e.key.toLowerCase()); keyboardMove(); });
 
         document.getElementById('pushBtn').addEventListener('pointerdown', (e) => { e.preventDefault(); socket.emit('pointerdown', { type: 'push' }); socket.emit('playerAction', { type: 'push' }); });
         document.getElementById('skillBtn').addEventListener('pointerdown', (e) => { e.preventDefault(); socket.emit('playerAction', { type: 'useSkill' }); });
