@@ -17,7 +17,8 @@ let poisonCircle = { x: 300, y: 300, r: 280 };
 
 let items = []; 
 let itemCounter = 0;
-let cdBuffSpawnTimer = 300; 
+let cdBuffSpawnTimer = 300;
+let cdBuffSpawnedThisGame = false; // 冷卻減半增益每局只生成一次
 
 // 🎯 遊戲流程狀態控制
 let gameStateStatus = "LOBBY"; 
@@ -40,10 +41,13 @@ io.on('connection', (socket) => {
         y: 300,
         vx: 0, vy: 0, angle: 0, 
         pushVx: 0, pushVy: 0, 
-        color: '#' + Math.floor(Math.random()*16777215).toString(16), 
+        color: '#' + Math.floor(Math.random()*16777215).toString(16).padStart(6, '0'), 
         hp: 100,
-        isReady: false,      
-        isAlive: true,       
+        isReady: false,
+        // 中途加入（遊戲進行/結算中）先觀戰，下一局 startGame 才參戰
+        isAlive: gameStateStatus === "LOBBY",
+        isSpectator: gameStateStatus !== "LOBBY",
+        pushCD: 0,       
         
         skillType: 1,       
         isDashing: false,   
@@ -58,6 +62,7 @@ io.on('connection', (socket) => {
 
     // 發送當前狀態與最新的房主是誰
     socket.emit('gameStateChange', { status: gameStateStatus, winner: winnerMessage, masterId: getRoomMasterId() });
+    if (players[socket.id].isSpectator) socket.emit('chatMessage', '👀 遊戲進行中，你先觀戰，下一局自動加入！');
     io.emit('currentPlayers', players);
 
     // 處理大廳「準備 / 開始遊戲」按鈕點擊
@@ -85,10 +90,11 @@ io.on('connection', (socket) => {
 
     socket.on('chooseSkill', (skillNum) => {
         if (!players[socket.id]) return;
-        players[socket.id].skillType = parseInt(skillNum);
         const cdMap = { 1: 90, 2: 180, 3: 240, 4: 150 };
-        let baseCD = cdMap[skillNum];
-        players[socket.id].skillMaxCD = players[socket.id].hasFastCD ? baseCD / 2 : baseCD;
+        let n = parseInt(skillNum);
+        if (!cdMap[n]) return; // 非法技能編號直接忽略，避免冷卻變 undefined
+        players[socket.id].skillType = n;
+        players[socket.id].skillMaxCD = players[socket.id].hasFastCD ? cdMap[n] / 2 : cdMap[n];
     });
 
     socket.on('playerMove', (moveData) => {
@@ -96,7 +102,11 @@ io.on('connection', (socket) => {
         let p = players[socket.id];
         if (!p.isAlive || p.isDashing || p.isCharging || p.freezeTicks > 0) return; 
 
-        let mx = moveData.vx; let my = moveData.vy;
+        if (!moveData || typeof moveData !== 'object') return;
+        let mx = Number(moveData.vx); let my = Number(moveData.vy);
+        if (!Number.isFinite(mx) || !Number.isFinite(my)) return;
+        let len = Math.hypot(mx, my);
+        if (len > 1) { mx /= len; my /= len; } // 向量長度上限 1，擋超高速
         if (p.reverseTicks > 0) { mx = -mx; my = -my; }
         p.vx = mx; p.vy = my;
         if (mx !== 0 || my !== 0) p.angle = Math.atan2(my, mx);
@@ -113,10 +123,12 @@ io.on('connection', (socket) => {
 
     socket.on('playerAction', (action) => {
         if (gameStateStatus !== "INGAME" || !players[socket.id]) return;
+        if (!action || typeof action !== 'object' || typeof action.type !== 'string') return;
         let attacker = players[socket.id];
         if (!attacker.isAlive || attacker.freezeTicks > 0) return; 
 
-        if (action.type === 'push' && !attacker.isDashing && !attacker.isCharging) {
+        if (action.type === 'push' && !attacker.isDashing && !attacker.isCharging && attacker.pushCD <= 0) {
+            attacker.pushCD = 15; // 推人冷卻 0.5 秒（30fps），避免無限連推
             const PUSH_RANGE = 60; let baseForce = 25; 
             io.emit('visualPush', { id: socket.id, x: attacker.x, y: attacker.y, angle: attacker.angle });
 
@@ -146,6 +158,7 @@ io.on('connection', (socket) => {
                 attacker.isDashing = true; attacker.dashTicks = 6; 
                 attacker.vx = Math.cos(attacker.angle) * 3.5; attacker.vy = Math.sin(attacker.angle) * 3.5;
                 attacker.skillCD = attacker.skillMaxCD;
+                io.emit('skillFX', { fx: 'dash', x: attacker.x, y: attacker.y, angle: attacker.angle });
             }
             else if (attacker.skillType === 2) {
                 const WALL_RADIUS = 20; let wallVx = Math.cos(attacker.angle) * 8; let wallVy = Math.sin(attacker.angle) * 8;
@@ -168,6 +181,7 @@ io.on('connection', (socket) => {
                     });
                 }
                 attacker.skillCD = attacker.skillMaxCD;
+                io.emit('skillFX', { fx: 'ice', x: attacker.x, y: attacker.y, angle: attacker.angle });
             }
             else if (attacker.skillType === 3) {
                 attacker.isCharging = true; attacker.chargeTicks = 30; attacker.vx = 0; attacker.vy = 0; 
@@ -187,6 +201,7 @@ io.on('connection', (socket) => {
                     }
                 });
                 attacker.skillCD = attacker.skillMaxCD;
+                io.emit('skillFX', { fx: 'wave', x: attacker.x, y: attacker.y, angle: attacker.angle });
             }
         }
     });
@@ -205,6 +220,7 @@ function startGame() {
     poisonCircle = { x: 300, y: 300, r: 280 }; 
     iceWalls = []; laserBeams = []; items = [];
     cdBuffSpawnTimer = 300;
+    cdBuffSpawnedThisGame = false;
 
     Object.keys(players).forEach(id => {
         let p = players[id];
@@ -212,6 +228,8 @@ function startGame() {
         p.y = 150 + Math.random() * 300;
         p.hp = 100;
         p.isAlive = true;
+        p.isSpectator = false;
+        p.pushCD = 0;
         p.isDashing = false; p.isCharging = false;
         p.freezeTicks = 0; p.webTicks = 0; p.reverseTicks = 0; p.giantTicks = 0; p.tinyTicks = 0; p.hasFastCD = false;
         p.skillCD = 0;
@@ -258,7 +276,7 @@ setInterval(() => {
         countdownToLobby--;
         if (countdownToLobby <= 0) {
             gameStateStatus = "LOBBY";
-            Object.keys(players).forEach(id => { players[id].isReady = false; players[id].isAlive = true; });
+            Object.keys(players).forEach(id => { players[id].isReady = false; players[id].isAlive = true; players[id].isSpectator = false; });
             io.emit('gameStateChange', { status: gameStateStatus, winner: "", masterId: getRoomMasterId() });
             io.emit('chatMessage', "歡迎回到大廳！請進行準備。");
         }
@@ -266,7 +284,7 @@ setInterval(() => {
         return;
     }
 
-    if (poisonCircle.r > 50) poisonCircle.r -= 0.04;
+    if (poisonCircle.r > 50) poisonCircle.r -= 0.055; // 280→50 約 140 秒縮完（原約 192 秒）
 
     if (items.filter(it => it.subType !== 3).length < 4 && Math.random() < 0.01) {
         let rType = Math.random() > 0.5 ? 'trap' : 'buff';
@@ -274,12 +292,14 @@ setInterval(() => {
         spawnRandomItem(rType, rSub);
     }
 
-    cdBuffSpawnTimer--;
-    if (cdBuffSpawnTimer === 90) {
-        io.emit('chatMessage', '⚠️ 警告：神級技能冷卻減半增益即將在 3 秒後於地圖中心實體化！快去爭奪！');
-        spawnRandomItem('buff', 3, false); 
+    if (!cdBuffSpawnedThisGame) {
+        cdBuffSpawnTimer--;
+        if (cdBuffSpawnTimer === 90) {
+            io.emit('chatMessage', '⚠️ 警告：神級技能冷卻減半增益即將在 3 秒後於地圖中心實體化！快去爭奪！');
+            spawnRandomItem('buff', 3, false);
+            cdBuffSpawnedThisGame = true; // 每局只生成一次，不再重生疊加
+        }
     }
-    if (cdBuffSpawnTimer <= 0) cdBuffSpawnTimer = 450;
 
     items.forEach(it => { if (!it.active) { it.spawnDelay--; if (it.spawnDelay <= 0) it.active = true; } });
 
@@ -301,6 +321,7 @@ setInterval(() => {
         if (p.giantTicks > 0) p.giantTicks--;
         if (p.tinyTicks > 0) p.tinyTicks--;
         if (p.skillCD > 0) p.skillCD--;
+        if (p.pushCD > 0) p.pushCD--;
 
         let speedMultiplier = 1;
         if (p.freezeTicks > 0) speedMultiplier = 0;      
@@ -318,6 +339,7 @@ setInterval(() => {
             if (p.chargeTicks <= 0) {
                 p.isCharging = false;
                 laserBeams.push({ x: p.x, y: p.y, angle: p.angle, timer: 5 });
+                io.emit('skillFX', { fx: 'laser', x: p.x, y: p.y, angle: p.angle });
                 Object.keys(players).forEach(targetId => {
                     if (targetId === id) return;
                     let target = players[targetId]; if(!target.isAlive) return;
@@ -347,7 +369,7 @@ setInterval(() => {
                 } else if (it.type === 'buff') {
                     if (it.subType === 1) { p.giantTicks = 240; p.tinyTicks = 0; } 
                     if (it.subType === 2) { p.tinyTicks = 240; p.giantTicks = 0; }  
-                    if (it.subType === 3) { p.hasFastCD = true; p.skillMaxCD /= 2; io.emit('chatMessage', `🎉 玩家【${p.name}】奪得了全場唯一的冷卻減半增益！`); }
+                    if (it.subType === 3) { if (!p.hasFastCD) { p.hasFastCD = true; p.skillMaxCD /= 2; } io.emit('chatMessage', `🎉 玩家【${p.name}】奪得了全場唯一的冷卻減半增益！`); }
                 }
                 items.splice(i, 1); 
             }
